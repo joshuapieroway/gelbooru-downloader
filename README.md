@@ -92,6 +92,11 @@ Slices are prepared once in the background with ImageMagick (`magick` or
 never re-decodes the source or re-uploads it through the terminal. Without
 ImageMagick, tall images fall back to the normal fit-inside-the-frame preview.
 
+Videos are previewed with a still poster frame (the board's sample image or
+thumbnail), so opening a video post is as fast as opening an image. The viewer
+never downloads or decodes the video itself; press `o` to watch the original
+on the image board.
+
 Quick downloads go to a dedicated subfolder (configurable via
 `downloads.quick_download_directory`, default
 `<downloads.directory>/quick-downloads/`), are recorded in history like any

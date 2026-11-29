@@ -4,6 +4,30 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.8] - 2026-11-28
+
+Patch release: instant video previews and a responsive viewer.
+
+### Fixed
+
+- Videos are previewed with a still poster frame instead of downloading and
+  decoding the video file. Opening a video post no longer waits on a large
+  transfer or blocks the TUI while `kitty icat` decodes it.
+- Poster images prefer the board's `sample_url`, then Gelbooru's `.jpg` frame
+  next to the video, and finally the thumbnail; failed candidates fall through
+  to the next one.
+- Video previews are cached as `*_preview.video.jpg`, so legacy full-video
+  cache entries are no longer reused and are removed after the first
+  successful thumbnail fetch.
+- Animated GIFs play one loop and return control to the viewer. kitty's
+  default is to loop forever, which previously kept `icat` alive until the
+  20-second timeout and froze the TUI.
+
+### Tests
+
+- Added wiremock coverage for poster selection and thumbnail fallback, and
+  unit tests for the video preview cache name.
+
 ## [1.2.7] - 2026-11-23
 
 Patch release: reliable `-` and `|` search operators on Gelbooru and Rule34.

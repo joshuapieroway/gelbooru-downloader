@@ -295,14 +295,14 @@ pub async fn show(
 
         let kind = media_kind(post);
         let cached_path = preview_path(post);
-        // Only static images are previewed. Videos and animated GIFs get a
-        // clear explanation instead of being handed to an external decoder.
+        // Videos are previewed with a still poster image so the viewer never
+        // has to download and decode a multi-megabyte video file.
         let previewable = is_previewable(kind);
         let cached = previewable && preview_is_cached(&cached_path);
 
         if !previewable {
-            // Videos and unknown file types are never handed to kitty: show a
-            // friendly explanation instead of letting a decoder fail/crash.
+            // Unknown file types are never handed to kitty: show a friendly
+            // explanation instead of letting a decoder fail/crash.
             clear_images();
             phase = Phase::Unsupported(match kind {
                 MediaKind::Video => "Video files cannot be previewed in the terminal.".to_string(),
@@ -318,7 +318,9 @@ pub async fn show(
             phase = Phase::Loading;
             let is_sample = should_use_sample(post);
             let quality_warning = is_quality_warning_needed(post);
-            status = if is_sample {
+            status = if kind == MediaKind::Video {
+                "Loading video thumbnail...".to_string()
+            } else if is_sample {
                 if quality_warning {
                     "Downloading preview (sample - press d for full-resolution)...".to_string()
                 } else {
@@ -1750,6 +1752,42 @@ fn is_quality_warning_needed(post: &Post) -> bool {
     max_dim > 1667
 }
 
+/// Replace a URL's path extension with `.jpg`, e.g. a video's poster frame.
+fn jpg_sibling(url: &str) -> Option<String> {
+    let mut parsed = url::Url::parse(url).ok()?;
+    let path = parsed.path();
+    let (base, _) = path.rsplit_once('.')?;
+    parsed.set_path(&format!("{base}.jpg"));
+    Some(parsed.to_string())
+}
+
+/// Static poster images that can stand in for a video.
+///
+/// Downloading and decoding the video just to show one frame is slow and can
+/// block the viewer for tens of seconds.  Boards expose a still image instead:
+/// Rule34 puts it in `sample_url`, Gelbooru keeps a `.jpg` next to the video,
+/// and every board has a thumbnail as the final fallback.
+fn video_preview_urls(post: &Post) -> Vec<String> {
+    let mut urls = Vec::new();
+    let sample = post.sample_url.trim();
+    if !sample.is_empty() {
+        urls.push(sample.to_string());
+    }
+    let file = post.file_url.trim();
+    if !file.is_empty() {
+        if let Some(poster) = jpg_sibling(file) {
+            if !urls.iter().any(|u| u == &poster) {
+                urls.push(poster);
+            }
+        }
+    }
+    let preview = post.preview_url.trim();
+    if !preview.is_empty() && !urls.iter().any(|u| u == preview) {
+        urls.push(preview.to_string());
+    }
+    urls
+}
+
 fn display_ext(post: &Post) -> String {
     let ext = post.extension();
     if ext.is_empty() {
@@ -1760,11 +1798,18 @@ fn display_ext(post: &Post) -> String {
 }
 
 fn preview_path(post: &Post) -> PathBuf {
-    let ext = post.extension();
-    let ext = if ext.is_empty() {
-        "img".to_string()
+    // Videos are previewed with a still poster image, never the video itself,
+    // so they get their own `.video.jpg` cache name. Keeping it separate also
+    // avoids reusing a legacy full-video cache entry.
+    let ext = if media_kind(post) == MediaKind::Video {
+        "video.jpg".to_string()
     } else {
-        ext
+        let ext = post.extension();
+        if ext.is_empty() {
+            "img".to_string()
+        } else {
+            ext
+        }
     };
     paths::data_dir()
         .join("previews")
@@ -1868,23 +1913,10 @@ fn ready_status(post: &Post, path: &Path) -> String {
     let size = std::fs::metadata(path)
         .map(|m| m.len())
         .unwrap_or_else(|_| post.file_size.max(0) as u64);
-    let ext = post.extension().to_ascii_lowercase();
-    let is_video = matches!(
-        ext.as_str(),
-        "mp4"
-            | "webm"
-            | "mkv"
-            | "mov"
-            | "avi"
-            | "wmv"
-            | "flv"
-            | "m4v"
-            | "mpg"
-            | "mpeg"
-            | "ogv"
-            | "ts"
-    );
-    let suffix = if is_video { " (first frame)" } else { "" };
+    let suffix = match media_kind(post) {
+        MediaKind::Video => " (video thumbnail)",
+        _ => "",
+    };
     format!(
         "Ready{} · {} · {} × {} px · {}",
         suffix,
@@ -2494,7 +2526,7 @@ fn display_tall_view(post: &Post, source: &Path, rect: Rect, offset: usize) -> R
 /// Very tall images (comic strips) are sliced into screenfuls at full width and
 /// scrolled by row offset; `scroll` is that offset. Those slices are shown
 /// through the graphics protocol directly, while everything else, including
-/// animations and videos, keeps using `kitty +kitten icat`.
+/// animations and video posters, keeps using `kitty +kitten icat`.
 ///
 /// The child process is polled with a timeout so a non-graphics terminal (or a
 /// decoder that hangs) can never wedge the whole TUI.
@@ -2511,23 +2543,16 @@ fn place_image(post: &Post, path: &Path, rect: Rect, scroll: usize) -> Result<()
             return Ok(());
         }
     }
-    let path = path
-        .to_str()
-        .ok_or_else(|| "Preview path is not valid UTF-8".to_string())?;
-    let place = format!("{}x{}@{}x{}", rect.width, rect.height, rect.x, rect.y);
-
-    let mut cmd = Command::new("kitty");
-    cmd.arg("+kitten")
-        .arg("icat")
-        .arg("--scale-up")
-        .arg("--place")
-        .arg(&place);
-
-    // Videos are shown as a single (first) frame: kitty can play them, but
-    // looping would keep the icat process alive and wedge the TUI's wait.
-    let ext = post.extension().to_ascii_lowercase();
-    let is_video = matches!(
-        ext.as_str(),
+    // If a video file itself ever reaches this point (for example a legacy
+    // cache entry), show only its first frame so icat exits instead of
+    // animating forever. Normal video previews are still images now.
+    let file_ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    let is_video_file = matches!(
+        file_ext.as_str(),
         "mp4"
             | "webm"
             | "mkv"
@@ -2541,8 +2566,26 @@ fn place_image(post: &Post, path: &Path, rect: Rect, scroll: usize) -> Result<()
             | "ogv"
             | "ts"
     );
-    if is_video {
+    let is_gif_file = file_ext == "gif";
+
+    let path = path
+        .to_str()
+        .ok_or_else(|| "Preview path is not valid UTF-8".to_string())?;
+    let place = format!("{}x{}@{}x{}", rect.width, rect.height, rect.x, rect.y);
+
+    let mut cmd = Command::new("kitty");
+    cmd.arg("+kitten")
+        .arg("icat")
+        .arg("--scale-up")
+        .arg("--place")
+        .arg(&place);
+
+    if is_video_file {
         cmd.arg("--loop").arg("0");
+    } else if is_gif_file {
+        // kitty's default is to loop forever, which keeps icat alive until the
+        // 20s timeout and freezes the viewer. Play one loop, then return.
+        cmd.arg("--loop").arg("1");
     }
 
     cmd.arg(path).stdout(Stdio::inherit()).stderr(Stdio::null());
@@ -2612,70 +2655,60 @@ async fn fetch_preview_to(post: &Post, target: &Path) -> Result<(PathBuf, bool),
 
     // Determine which URL to use - prefer sample for large images to load faster
     // Gelbooru provides: file_url (full), sample_url (~1000px), preview_url (thumbnail)
-    let used_sample = should_use_sample(post) && !post.sample_url.trim().is_empty();
-    let file_url = if used_sample {
-        post.sample_url.clone()
+    let is_video = media_kind(post) == MediaKind::Video;
+    let (urls, used_sample) = if is_video {
+        let urls = video_preview_urls(post);
+        if urls.is_empty() {
+            return Err("This video has no preview image - press o to open the post".to_string());
+        }
+        (urls, true)
     } else {
-        post.file_url.clone()
+        if post.file_url.trim().is_empty() {
+            return Err("This post has no file URL".to_string());
+        }
+        let used_sample = should_use_sample(post) && !post.sample_url.trim().is_empty();
+        let file_url = if used_sample {
+            post.sample_url.clone()
+        } else {
+            post.file_url.clone()
+        };
+        (vec![file_url], used_sample)
     };
 
     let client = preview_client()?;
 
-    // Gelbooru hotlink protection redirects to hotlink.php; follow manually so
-    // the Referer header is preserved on every hop.
-    let mut url = file_url.clone();
+    // Try each candidate poster frame in turn. Gelbooru's derived `.jpg`
+    // sibling is the best quality, but it is not guaranteed to exist, so a
+    // failure falls through to the board's thumbnail instead of failing the
+    // whole preview.
+    let mut last_error = None;
     let mut response = None;
-    for _ in 0..8 {
-        let resp = client
-            .get(&url)
-            .header(reqwest::header::REFERER, referer_for_url(&url))
-            .send()
-            .await
-            .map_err(|e| format!("Download failed: {e}"))?;
-        if resp.status().is_redirection() {
-            if let Some(loc) = resp
-                .headers()
-                .get(reqwest::header::LOCATION)
-                .and_then(|v| v.to_str().ok())
-            {
-                url = resolve_url(&url, loc);
-                continue;
-            }
-        }
-        response = Some(resp);
-        break;
-    }
-
-    let resp = response.ok_or_else(|| "Too many redirects".to_string())?;
-    let status = resp.status();
-    if !status.is_success() {
-        return Err(format!("HTTP {status}"));
-    }
-
-    if let Some(ct) = resp
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-    {
-        if !ct.is_empty()
-            && !ct.starts_with("image/")
-            && !ct.starts_with("video/")
-            && ct != "application/octet-stream"
-        {
-            return Err(format!(
-                "Server returned {ct} instead of media - press o to open the post"
-            ));
+    for candidate in &urls {
+        let timeout = if is_video {
+            Duration::from_secs(15)
+        } else {
+            Duration::from_secs(45)
+        };
+        match fetch_media_response(client, candidate, timeout).await {
+            Ok(resp) => match check_preview_response(&resp, is_video) {
+                Ok(()) => {
+                    response = Some(resp);
+                    break;
+                }
+                Err(e) => last_error = Some(e),
+            },
+            Err(e) => last_error = Some(e),
         }
     }
 
-    if let Some(len) = resp.content_length() {
-        if len > MAX_PREVIEW_BYTES {
-            return Err(format!(
-                "File is too large to preview ({}) - press o to open the post",
-                human_bytes(len)
-            ));
+    let resp = response.ok_or_else(|| {
+        let detail = last_error.unwrap_or_else(|| "No preview URL".to_string());
+        if is_video {
+            format!("Could not load a video thumbnail ({detail}) - press o to open the post")
+        } else {
+            detail
         }
-    }
+    })?;
 
     let dir = target
         .parent()
@@ -2691,6 +2724,18 @@ async fn fetch_preview_to(post: &Post, target: &Path) -> Result<(PathBuf, bool),
                 let _ = std::fs::remove_file(&tmp);
                 format!("Could not save preview: {e}")
             })?;
+            if is_video {
+                // Old versions cached the whole video file here. It is no
+                // longer used, so reclaim the space.
+                let legacy = paths::data_dir().join("previews").join(format!(
+                    "{}_preview.{}",
+                    post.id,
+                    post.extension()
+                ));
+                if legacy != target {
+                    let _ = std::fs::remove_file(legacy);
+                }
+            }
             Ok((target.to_path_buf(), used_sample))
         }
         Err(e) => {
@@ -2698,6 +2743,70 @@ async fn fetch_preview_to(post: &Post, target: &Path) -> Result<(PathBuf, bool),
             Err(e)
         }
     }
+}
+
+/// Fetch a media URL, following redirects manually so the Referer header is
+/// preserved on every hop (Gelbooru's hotlink protection needs it).
+async fn fetch_media_response(
+    client: &reqwest::Client,
+    file_url: &str,
+    timeout: Duration,
+) -> Result<reqwest::Response, String> {
+    let mut url = file_url.to_string();
+    for _ in 0..8 {
+        let resp = client
+            .get(&url)
+            .header(reqwest::header::REFERER, referer_for_url(&url))
+            .timeout(timeout)
+            .send()
+            .await
+            .map_err(|e| format!("Download failed: {e}"))?;
+        if resp.status().is_redirection() {
+            if let Some(loc) = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+            {
+                url = resolve_url(&url, loc);
+                continue;
+            }
+        }
+        if !resp.status().is_success() {
+            return Err(format!("HTTP {}", resp.status()));
+        }
+        return Ok(resp);
+    }
+    Err("Too many redirects".to_string())
+}
+
+/// Reject responses that are clearly not media (an HTML error page, or a file
+/// larger than the preview budget) before writing anything to the cache.
+fn check_preview_response(resp: &reqwest::Response, video_thumb: bool) -> Result<(), String> {
+    if let Some(ct) = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+    {
+        let allowed = ct.is_empty()
+            || ct.starts_with("image/")
+            || ct == "application/octet-stream"
+            || (!video_thumb && ct.starts_with("video/"));
+        if !allowed {
+            return Err(format!(
+                "Server returned {ct} instead of media - press o to open the post"
+            ));
+        }
+    }
+
+    if let Some(len) = resp.content_length() {
+        if len > MAX_PREVIEW_BYTES {
+            return Err(format!(
+                "File is too large to preview ({}) - press o to open the post",
+                human_bytes(len)
+            ));
+        }
+    }
+    Ok(())
 }
 
 async fn stream_to_file(resp: reqwest::Response, tmp: &Path) -> Result<(), String> {
@@ -3375,6 +3484,113 @@ mod tests {
         assert_eq!(std::fs::read(&target).unwrap(), body);
         // Only the final file is left; the temporary file was renamed away.
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn video_previews_use_a_poster_image() {
+        let mut video = post("https://img4.gelbooru.com/images/ab/cd/123.mp4");
+        video.preview_url =
+            "https://img4.gelbooru.com/thumbnails/ab/cd/thumbnail_123.jpg".to_string();
+        assert_eq!(
+            video_preview_urls(&video),
+            vec![
+                "https://img4.gelbooru.com/images/ab/cd/123.jpg".to_string(),
+                video.preview_url.clone(),
+            ]
+        );
+
+        // Rule34 provides a proper poster frame in sample_url; it comes first.
+        video.sample_url = "https://api-cdn.rule34.xxx/images/1/123.jpg".to_string();
+        assert_eq!(
+            video_preview_urls(&video),
+            vec![
+                video.sample_url.clone(),
+                "https://img4.gelbooru.com/images/ab/cd/123.jpg".to_string(),
+                video.preview_url.clone(),
+            ]
+        );
+
+        assert_eq!(
+            jpg_sibling("https://img4.gelbooru.com/images/ab/cd/123.mp4?x=1").as_deref(),
+            Some("https://img4.gelbooru.com/images/ab/cd/123.jpg?x=1")
+        );
+    }
+
+    #[test]
+    fn video_previews_are_cached_as_a_still_image() {
+        let mut video = post("https://img4.gelbooru.com/images/ab/cd/123.mp4");
+        video.id = 123;
+        let path = preview_path(&video);
+        assert_eq!(path.extension().and_then(|e| e.to_str()), Some("jpg"));
+        assert!(path.to_string_lossy().ends_with("123_preview.video.jpg"));
+    }
+
+    #[tokio::test]
+    async fn video_previews_download_the_poster_not_the_video() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let poster = b"poster-frame".to_vec();
+        Mock::given(method("GET"))
+            .and(path("/images/123.jpg"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "image/jpeg")
+                    .set_body_bytes(poster.clone()),
+            )
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("123_preview.video.jpg");
+        let video = Post {
+            id: 123,
+            file_url: format!("{}/images/123.mp4", server.uri()),
+            preview_url: format!("{}/thumb/123.jpg", server.uri()),
+            ..Post::default()
+        };
+
+        let (saved, _) = fetch_preview_to(&video, &target).await.unwrap();
+        assert_eq!(saved, target);
+        assert_eq!(std::fs::read(&target).unwrap(), poster);
+
+        // The multi-megabyte video URL must never be requested.
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].url.path(), "/images/123.jpg");
+    }
+
+    #[tokio::test]
+    async fn video_previews_fall_back_to_the_thumbnail() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let thumb = b"tiny-thumbnail".to_vec();
+        // No mock for /images/123.jpg: wiremock answers 404.
+        Mock::given(method("GET"))
+            .and(path("/thumb/123.jpg"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "image/jpeg")
+                    .set_body_bytes(thumb.clone()),
+            )
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("123_preview.video.jpg");
+        let video = Post {
+            id: 123,
+            file_url: format!("{}/images/123.mp4", server.uri()),
+            preview_url: format!("{}/thumb/123.jpg", server.uri()),
+            ..Post::default()
+        };
+
+        let (saved, _) = fetch_preview_to(&video, &target).await.unwrap();
+        assert_eq!(saved, target);
+        assert_eq!(std::fs::read(&target).unwrap(), thumb);
     }
 
     #[test]
