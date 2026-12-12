@@ -81,7 +81,17 @@ pub fn output_path(
     }
 
     let mut filename = render(filename_template, &ctx);
-    if filename.trim().is_empty() {
+    let stem_is_named = match filename.rsplit_once('.') {
+        Some((stem, _)) => stem.chars().any(char::is_alphanumeric),
+        None => filename.chars().any(char::is_alphanumeric),
+    };
+    if !stem_is_named {
+        if !filename_template.trim().is_empty() {
+            tracing::warn!(
+                template = %filename_template,
+                "filename template expanded to an empty name; using the default template"
+            );
+        }
         filename = render(DEFAULT_FILENAME_TEMPLATE, &ctx);
     }
     if Path::new(&filename).extension().is_none() {
@@ -316,6 +326,18 @@ mod tests {
             output_path(Path::new("/tmp"), &post, "", "", "", false),
             PathBuf::from("/tmp/0_file.jpg")
         );
+    }
+
+    #[test]
+    fn a_template_that_expands_to_an_empty_name_uses_the_default() {
+        let post = Post::default();
+        for template in ["{artist}_{character}.{ext}", "{artist}.{ext}", "{unknown}"] {
+            assert_eq!(
+                output_path(Path::new("/tmp"), &post, template, "", "", false),
+                PathBuf::from("/tmp/0_file.jpg"),
+                "{template}"
+            );
+        }
     }
 
     #[test]

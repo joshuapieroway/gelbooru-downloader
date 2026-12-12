@@ -4,6 +4,41 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] - 2026-12-11
+
+Minor release: safe previews of search results and easier queue upkeep.
+
+### Added
+
+- `gelbooru download <target> --dry-run` resolves the search (or post id) and
+  prints the posts that would be downloaded, including id, rating, dimensions,
+  score, extension, and URL. `--json` prints the full post data. No media is
+  transferred and the download directory is not created.
+- `gelbooru queue prune --older-than-days N [--failed-only]` removes finished
+  queue rows, and `queue list` now shows how long ago each row was updated.
+  Rows still `queued` or `downloading` are always kept for `queue resume`.
+- `repl search` and `repl download` accept `--sort` and `--order` with the same
+  validation as the CLI. A leading `-tag` exclusion is still treated as a tag,
+  not an option.
+
+### Changed
+
+- Filename templates whose placeholders all render empty fall back to the
+  default (`<id>_<md5>.<ext>`) and log a warning instead of producing names
+  such as `_.jpg`.
+- Configuration is validated after CLI/env overrides. Zero concurrency, an
+  empty download directory or filename template, and zero `search.page_size`
+  now fail fast with a clear message.
+- Removed six unused dependencies.
+
+### Tests
+
+- Resume coverage now proves both a truncated and a corrupted `.part` file
+  finish with the hash of the exact bytes on disk.
+- Added CLI tests for `download --dry-run`, queue prune/age tests, REPL
+  argument parsing tests, template fallback tests, and config validation
+  tests.
+
 ## [1.2.8] - 2026-11-28
 
 Patch release: instant video previews and a responsive viewer.

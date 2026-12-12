@@ -11,6 +11,56 @@ pub struct ReplContext {
     pub db: Arc<HistoryDb>,
 }
 
+/// Parse `--sort`/`--order` out of a REPL command's arguments.
+///
+/// Only long options are treated as flags, so a leading `-tag` exclusion stays
+/// part of the search query. Both `--sort score` and `--sort=score` are
+/// accepted, and unknown long options fail loudly instead of being sent to the
+/// board as tags.
+fn parse_search_args(
+    args: &[&str],
+) -> std::result::Result<(String, Option<String>, Option<String>), String> {
+    let mut tags = Vec::new();
+    let mut sort = None;
+    let mut order = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i];
+        match arg {
+            "--sort" | "--order" => {
+                let value = args
+                    .get(i + 1)
+                    .ok_or_else(|| format!("{arg} needs a value"))?;
+                if arg == "--sort" {
+                    sort = Some(value.to_string());
+                } else {
+                    order = Some(value.to_string());
+                }
+                i += 2;
+            }
+            _ if arg.starts_with("--sort=") => {
+                sort = Some(arg["--sort=".len()..].to_string());
+                i += 1;
+            }
+            _ if arg.starts_with("--order=") => {
+                order = Some(arg["--order=".len()..].to_string());
+                i += 1;
+            }
+            _ if arg.starts_with("--") => {
+                return Err(format!("unknown option: {arg}"));
+            }
+            _ => {
+                tags.push(arg.to_string());
+                i += 1;
+            }
+        }
+    }
+    if tags.is_empty() {
+        return Err("missing tags or post id".to_string());
+    }
+    Ok((tags.join(" "), sort, order))
+}
+
 pub async fn run(ctx: ReplContext) -> Result<()> {
     let mut rl = DefaultEditor::new()
         .map_err(|e| crate::utils::error::AppError::Other(anyhow::anyhow!(e)))?;
@@ -30,11 +80,24 @@ pub async fn run(ctx: ReplContext) -> Result<()> {
                     ["exit"] | ["quit"] => break,
                     ["help"] => {
                         println!(
-                            "Commands: search <tags>, inspect <id>, download <id|tags>, history [query], presets, config, exit"
+                            "Commands: search <tags> [--sort S] [--order O], inspect <id>, download <id|tags> [--sort S] [--order O], history [query], presets, config, exit"
+                        );
+                        println!(
+                            "Sort keys: score, id, width, height, created, date, created_at, rating. Order: asc, desc."
                         );
                     }
                     ["search", rest @ ..] => {
-                        let tags = rest.join(" ");
+                        let (tags, sort, order) = match parse_search_args(rest) {
+                            Ok(parsed) => parsed,
+                            Err(e) => {
+                                println!("Error: {e}");
+                                continue;
+                            }
+                        };
+                        if let Err(e) = crate::api::search::validate_sort_order(&sort, &order) {
+                            println!("Error: {e}");
+                            continue;
+                        }
                         println!("Searching: {}", tags);
                         match crate::api::search::search_all(
                             &ctx.client,
@@ -44,8 +107,8 @@ pub async fn run(ctx: ReplContext) -> Result<()> {
                                 rating: None,
                                 limit: ctx.config.search.default_limit,
                                 page_size: ctx.config.search.page_size,
-                                sort: None,
-                                order: None,
+                                sort,
+                                order,
                                 filters: crate::filters::rules::FilterRules::default(),
                             },
                         )
@@ -64,11 +127,23 @@ pub async fn run(ctx: ReplContext) -> Result<()> {
                         }
                     }
                     ["download", rest @ ..] if !rest.is_empty() => {
-                        let target = rest.join(" ");
-                        let engine = crate::downloader::engine::DownloadEngine::new(
+                        let (target, sort, order) = match parse_search_args(rest) {
+                            Ok(parsed) => parsed,
+                            Err(e) => {
+                                println!("Error: {e}");
+                                continue;
+                            }
+                        };
+                        if let Err(e) = crate::api::search::validate_sort_order(&sort, &order) {
+                            println!("Error: {e}");
+                            continue;
+                        }
+                        let mut engine = crate::downloader::engine::DownloadEngine::new(
                             ctx.config.clone(),
                             Some(ctx.db.clone()),
                         );
+                        engine.sort = sort.clone();
+                        engine.order = order.clone();
                         let out_dir = Some(ctx.config.download_dir());
                         if let Ok(id) = target.parse::<i64>() {
                             match ctx.client.get_post(id).await {
@@ -84,8 +159,8 @@ pub async fn run(ctx: ReplContext) -> Result<()> {
                                 rating: None,
                                 limit: ctx.config.search.default_limit,
                                 page_size: ctx.config.search.page_size,
-                                sort: None,
-                                order: None,
+                                sort,
+                                order,
                                 filters: crate::filters::rules::FilterRules::default(),
                             };
                             match crate::api::search::search_all(&ctx.client, &ctx.config, &params)
@@ -154,4 +229,53 @@ pub async fn run(ctx: ReplContext) -> Result<()> {
     }
     let _ = rl.save_history(&crate::utils::paths::data_dir().join("repl_history.txt"));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_search_args;
+
+    #[test]
+    fn parses_sort_and_order_flags() {
+        let (tags, sort, order) =
+            parse_search_args(&["cat", "--sort", "score", "--order", "desc"]).unwrap();
+        assert_eq!(tags, "cat");
+        assert_eq!(sort.as_deref(), Some("score"));
+        assert_eq!(order.as_deref(), Some("desc"));
+    }
+
+    #[test]
+    fn supports_equals_form_and_keeps_exclusions() {
+        let (tags, sort, order) =
+            parse_search_args(&["-dog", "cat", "--sort=score", "--order=asc"]).unwrap();
+        assert_eq!(tags, "-dog cat");
+        assert_eq!(sort.as_deref(), Some("score"));
+        assert_eq!(order.as_deref(), Some("asc"));
+    }
+
+    #[test]
+    fn order_can_be_given_without_sort() {
+        let (tags, sort, order) = parse_search_args(&["cat", "--order", "asc"]).unwrap();
+        assert_eq!(tags, "cat");
+        assert_eq!(sort, None);
+        assert_eq!(order.as_deref(), Some("asc"));
+    }
+
+    #[test]
+    fn sort_without_a_value_is_an_error() {
+        let err = parse_search_args(&["cat", "--sort"]).unwrap_err();
+        assert!(err.contains("--sort needs a value"), "{err}");
+    }
+
+    #[test]
+    fn unknown_long_option_is_an_error() {
+        let err = parse_search_args(&["cat", "--unknown"]).unwrap_err();
+        assert!(err.contains("unknown option"), "{err}");
+    }
+
+    #[test]
+    fn missing_query_is_an_error() {
+        let err = parse_search_args(&["--sort", "score"]).unwrap_err();
+        assert!(err.contains("missing tags"), "{err}");
+    }
 }

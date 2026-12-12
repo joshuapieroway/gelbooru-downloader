@@ -1,6 +1,6 @@
 # TODO — gelbooru-downloader
 
-Project version: 1.2.8 (2026-11-28)
+Project version: 1.3.0 (2026-12-11)
 Source of truth for planned work. Update as items ship; move done items to the bottom.
 
 ## High Priority — sort/filter parity
@@ -8,9 +8,9 @@ Source of truth for planned work. Update as items ship; move done items to the b
 - [x] Add `--sort` and `--order` to `batch`, `preset run`, and `watch` for parity with `download`/`search` (currently `sort: None` in `src/batch/mod.rs`, `src/presets/mod.rs`, `src/watch/mod.rs`)
 - [x] Add `--rating` and `--limit` passthrough to `batch` and `watch` (currently hardcoded to `None` / default)
 - [x] Validate `--sort` / `--order` values and fail fast with a helpful message instead of silently falling back to `id` in `src/api/search.rs`
-- [ ] Add `--sort` / `--order` to `repl download` for full parity (currently `sort: None` in `src/repl/mod.rs`)
-- [ ] Add `gelbooru download --dry-run` to list resolved posts without transferring files
-- [ ] Clean up stale persistent-queue rows: surface `queue list` age and prune rows older than N days
+- [x] Add `--sort` / `--order` to `repl download` for full parity (currently `sort: None` in `src/repl/mod.rs`)
+- [x] Add `gelbooru download --dry-run` to list resolved posts without transferring files
+- [x] Clean up stale persistent-queue rows: surface `queue list` age and prune rows older than N days
 
 ## Medium Priority — reliability & tests
 
@@ -22,14 +22,14 @@ Source of truth for planned work. Update as items ship; move done items to the b
 - [x] Fix post_id duplicate check to only skip when existing path is in the same directory as the target (prevents skipping downloads to different output directories)
 - [x] Add regression test `same_post_downloaded_to_different_directory_is_not_skipped` to verify the fix
 - [ ] Add coverage for `batch`, `watch`, `preset`, and `repl` integration paths (currently only API + downloader are integration-tested)
-- [ ] Harden filename/folder templates: reject empty expanded names and surface a warning when every placeholder renders empty
-- [ ] Add config schema validation with friendly errors for bad TOML values (concurrency, page_size, templates)
+- [x] Harden filename/folder templates: reject empty expanded names and surface a warning when every placeholder renders empty
+- [x] Add config schema validation with friendly errors for bad TOML values (concurrency, page_size, templates)
 - [ ] Add bandwidth limiting (`downloads.bandwidth_limit_mbps`) and per-file pause/cancel in the TUI Queue tab
-- [ ] Verify interrupted-download resume hashes correctly when `.part` is truncated or corrupted (add a test)
+- [x] Verify interrupted-download resume hashes correctly when `.part` is truncated or corrupted (add a test)
 
 ## Low Priority / Future
 
-- [ ] Document sort values and template placeholders in `--help` long-help (`score`, `id`, `width`, `height`, `created`, `rating`)
+- [x] Document sort values and template placeholders in `--help` long-help (`score`, `id`, `width`, `height`, `created`, `rating`)
 - [ ] Add TUI sort control (cycle `score`/`id`/`date`) and limit control alongside the existing 25/50/100 page cycle
 - [ ] Export history with `--format=json` in addition to CSV; include `sort`/`order` used for the search
 - [ ] Reduce TUI `viewer.rs` size (2451 lines) by extracting preview cache and tag-panel rendering

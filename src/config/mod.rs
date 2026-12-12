@@ -263,6 +263,25 @@ impl Config {
         crate::utils::paths::expand_tilde(&self.downloads.directory)
     }
 
+    /// Reject configuration values that would deadlock the downloader or
+    /// produce empty paths. Called after env/CLI overrides so every entry point
+    /// gets the same friendly error instead of a runtime panic or hang.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if self.downloads.concurrency == 0 {
+            anyhow::bail!("downloads.concurrency must be at least 1");
+        }
+        if self.downloads.directory.trim().is_empty() {
+            anyhow::bail!("downloads.directory must not be empty");
+        }
+        if self.downloads.filename_template.trim().is_empty() {
+            anyhow::bail!("downloads.filename_template must not be empty");
+        }
+        if self.search.page_size == 0 {
+            anyhow::bail!("search.page_size must be at least 1");
+        }
+        Ok(())
+    }
+
     /// Validated list of search result columns, in display order.
     pub fn search_columns(&self) -> Vec<String> {
         const VALID: &[&str] = &[
@@ -379,6 +398,32 @@ mod tests {
         assert!(!cfg.downloads.character_include_series);
         assert!(cfg.downloads.folder_template.is_empty());
         assert!(cfg.downloads.bandwidth_limit.is_none());
+    }
+
+    #[test]
+    fn default_configuration_is_valid() {
+        Config::default().validate().unwrap();
+    }
+
+    #[test]
+    fn validation_rejects_zero_and_missing_values() {
+        type Mutation = fn(&mut Config);
+        let cases: Vec<(&str, Mutation)> = vec![
+            ("downloads.concurrency", |c| c.downloads.concurrency = 0),
+            ("downloads.directory", |c| {
+                c.downloads.directory = "  ".into()
+            }),
+            ("downloads.filename_template", |c| {
+                c.downloads.filename_template = "  ".into()
+            }),
+            ("search.page_size", |c| c.search.page_size = 0),
+        ];
+        for (name, change) in cases {
+            let mut cfg = Config::default();
+            change(&mut cfg);
+            let err = cfg.validate().unwrap_err().to_string();
+            assert!(err.contains(name), "{name}: {err}");
+        }
     }
 
     #[test]

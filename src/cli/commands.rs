@@ -1,4 +1,5 @@
 use crate::api::client::GelbooruClient;
+use crate::api::models::Post;
 use crate::api::search;
 use crate::batch;
 use crate::config::Config;
@@ -79,9 +80,9 @@ pub enum Commands {
         /// Tags to exclude from results.
         #[arg(long)]
         exclude: Vec<String>,
-        #[arg(long)]
+        #[arg(long, help = SORT_HELP)]
         sort: Option<String>,
-        #[arg(long)]
+        #[arg(long, help = ORDER_HELP)]
         order: Option<String>,
     },
     Inspect {
@@ -120,9 +121,9 @@ pub enum Commands {
         include: Vec<String>,
         #[arg(long)]
         exclude: Vec<String>,
-        #[arg(long)]
+        #[arg(long, help = SORT_HELP)]
         sort: Option<String>,
-        #[arg(long)]
+        #[arg(long, help = ORDER_HELP)]
         order: Option<String>,
     },
     Download {
@@ -137,6 +138,9 @@ pub enum Commands {
         output: Option<PathBuf>,
         #[arg(long)]
         force: bool,
+        /// List matching posts without downloading any files.
+        #[arg(long)]
+        dry_run: bool,
         /// Override the configured filename template for this download.
         #[arg(long)]
         filename_template: Option<String>,
@@ -147,9 +151,9 @@ pub enum Commands {
         include: Vec<String>,
         #[arg(long)]
         exclude: Vec<String>,
-        #[arg(long)]
+        #[arg(long, help = SORT_HELP)]
         sort: Option<String>,
-        #[arg(long)]
+        #[arg(long, help = ORDER_HELP)]
         order: Option<String>,
     },
     Batch {
@@ -159,9 +163,9 @@ pub enum Commands {
         limit: Option<u32>,
         #[arg(long)]
         rating: Option<String>,
-        #[arg(long)]
+        #[arg(long, help = SORT_HELP)]
         sort: Option<String>,
-        #[arg(long)]
+        #[arg(long, help = ORDER_HELP)]
         order: Option<String>,
         #[arg(long, default_value_t = 4)]
         jobs: usize,
@@ -190,9 +194,9 @@ pub enum Commands {
         /// Maximum matching posts per poll (defaults to 100).
         #[arg(long)]
         limit: Option<u32>,
-        #[arg(long)]
+        #[arg(long, help = SORT_HELP)]
         sort: Option<String>,
-        #[arg(long)]
+        #[arg(long, help = ORDER_HELP)]
         order: Option<String>,
     },
     Repl,
@@ -225,6 +229,15 @@ pub enum QueueCmd {
         #[arg(long)]
         failed: bool,
     },
+    /// Remove finished rows older than a number of days.
+    Prune {
+        /// Age threshold in days.
+        #[arg(long, default_value_t = 30)]
+        older_than_days: u32,
+        /// Only prune failed rows, keeping completed/cancelled history.
+        #[arg(long)]
+        failed_only: bool,
+    },
     Remove {
         id: i64,
     },
@@ -239,9 +252,9 @@ pub enum PresetCmd {
         tags: Option<String>,
         #[arg(long)]
         rating: Option<String>,
-        #[arg(long)]
+        #[arg(long, help = SORT_HELP)]
         sort: Option<String>,
-        #[arg(long)]
+        #[arg(long, help = ORDER_HELP)]
         order: Option<String>,
         /// Override the configured filename template when this preset runs.
         #[arg(long)]
@@ -253,10 +266,12 @@ pub enum PresetCmd {
     List,
     Run {
         name: String,
-        /// Override sort for this run (overrides the stored preset).
+        /// Override sort for this run (overrides the stored preset). Sort key:
+        /// score, id, width, height, created, date, created_at, or rating.
         #[arg(long)]
         sort: Option<String>,
-        /// Override order for this run (overrides the stored preset).
+        /// Override order for this run (overrides the stored preset). Sort
+        /// direction: asc or desc.
         #[arg(long)]
         order: Option<String>,
     },
@@ -281,6 +296,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
     if let Some(k) = &cli.api_key {
         cfg.api.api_key = k.clone();
     }
+    cfg.validate()?;
 
     let db = if cfg.database.enabled {
         Some(Arc::new(HistoryDb::open(&cfg.db_path())?))
@@ -453,6 +469,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
             limit,
             output,
             force,
+            dry_run,
             filename_template,
             folder_template,
             include,
@@ -465,6 +482,32 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
                 .or_else(|| Some(cfg.download_dir()));
             if force {
                 cfg.downloads.skip_duplicates = false;
+            }
+            if dry_run {
+                if let Ok(id) = target.parse::<i64>() {
+                    let post = client.get_post(id).await?;
+                    print_dry_run(&[post], cli.json)?;
+                } else {
+                    let mut rules = FilterRules::default();
+                    if let Some(r) = &rating {
+                        rules.ratings = crate::filters::rules::parse_ratings(r);
+                    }
+                    rules.include_tags = include;
+                    rules.exclude_tags = exclude;
+                    search::validate_sort_order(&sort, &order)?;
+                    let params = search::SearchParams {
+                        tags: target.clone(),
+                        rating: rating.clone(),
+                        limit: limit.unwrap_or(cfg.search.default_limit),
+                        page_size: cfg.search.page_size,
+                        sort: sort.clone(),
+                        order: order.clone(),
+                        filters: rules,
+                    };
+                    let posts = search::search_all(&client, &cfg, &params).await?;
+                    print_dry_run(&posts, cli.json)?;
+                }
+                return Ok(());
             }
             let mut engine = DownloadEngine::new(cfg.clone(), db.clone());
             engine.label = Some(target.clone());
@@ -831,8 +874,11 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
                                 .as_deref()
                                 .map(|e| format!(" | {e}"))
                                 .unwrap_or_default();
+                            let age = human_age(&row.updated_at)
+                                .map(|a| format!(" | updated {a}"))
+                                .unwrap_or_default();
                             println!(
-                                "{} | {} | post {} | {}x{} | {} | attempts {}{}",
+                                "{} | {} | post {} | {}x{} | {} | attempts {}{}{}",
                                 row.id,
                                 row.status,
                                 row.post_id,
@@ -840,6 +886,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
                                 row.post.height,
                                 row.output_dir,
                                 row.attempts,
+                                age,
                                 error
                             );
                         }
@@ -877,6 +924,16 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
                     let removed = db.queue_clear(status).await?;
                     println!("Removed {removed} queue record(s).");
                 }
+                QueueCmd::Prune {
+                    older_than_days,
+                    failed_only,
+                } => {
+                    let status = failed_only.then_some("failed");
+                    let removed = db.queue_prune(older_than_days, status).await?;
+                    println!(
+                        "Removed {removed} queue record(s) older than {older_than_days} day(s)."
+                    );
+                }
                 QueueCmd::Remove { id } => {
                     db.queue_remove(id).await?;
                     println!("Removed queue record {id}.");
@@ -886,6 +943,54 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
         Commands::Tui => {
             tui::run_tui(cfg).await?;
         }
+    }
+    Ok(())
+}
+
+/// Human-readable age for a queue row's RFC 3339 `updated_at` value.
+fn human_age(timestamp: &str) -> Option<String> {
+    human_age_at(timestamp, chrono::Utc::now())
+}
+
+fn human_age_at(timestamp: &str, now: chrono::DateTime<chrono::Utc>) -> Option<String> {
+    let then = chrono::DateTime::parse_from_rfc3339(timestamp)
+        .ok()?
+        .with_timezone(&chrono::Utc);
+    let seconds = (now - then).num_seconds().max(0);
+    Some(if seconds < 60 {
+        "just now".to_string()
+    } else if seconds < 3_600 {
+        format!("{}m ago", seconds / 60)
+    } else if seconds < 86_400 {
+        format!("{}h ago", seconds / 3_600)
+    } else {
+        format!("{}d ago", seconds / 86_400)
+    })
+}
+
+/// One-line summary used by dry runs (and mirroring `search` output).
+fn print_post_summary(post: &Post) {
+    println!(
+        "{} | {} | {}x{} | score {} | {} | {}",
+        post.id,
+        post.rating,
+        post.width,
+        post.height,
+        post.score,
+        post.extension(),
+        post.file_url
+    );
+}
+
+/// Print the posts a real download would have processed.
+fn print_dry_run(posts: &[Post], json: bool) -> anyhow::Result<()> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(posts)?);
+    } else {
+        for post in posts {
+            print_post_summary(post);
+        }
+        println!("Would download {} post(s).", posts.len());
     }
     Ok(())
 }
@@ -925,6 +1030,12 @@ fn styled_progress_bar(len: u64, template: &str) -> ProgressBar {
 /// size, speed and the number of finished files.
 const BYTES_TEMPLATE: &str = "{spinner:.green} [{bar:24.cyan/blue}] {percent:>3}% {binary_bytes:>9}/{binary_total_bytes:>9} {binary_bytes_per_sec:>10} {msg}";
 
+/// Accepted `--sort` keys, shown in `--help`.
+const SORT_HELP: &str = "Sort key: score, id, width, height, created, date, created_at, or rating";
+
+/// Accepted `--order` values, shown in `--help`.
+const ORDER_HELP: &str = "Sort direction: asc or desc";
+
 /// File-count bar used when the API does not report any file sizes.
 const COUNT_TEMPLATE: &str =
     "{spinner:.green} [{bar:24.cyan/blue}] {percent:>3}% {pos}/{len} files";
@@ -951,6 +1062,30 @@ mod tests {
             ProgressStyle::with_template(template)
                 .unwrap_or_else(|e| panic!("invalid template {template:?}: {e}"));
         }
+    }
+
+    #[test]
+    fn queue_age_is_human_readable() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-11T12:00:00+00:00")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        assert_eq!(
+            human_age_at("2026-12-11T11:59:30+00:00", now).as_deref(),
+            Some("just now")
+        );
+        assert_eq!(
+            human_age_at("2026-12-11T11:30:00+00:00", now).as_deref(),
+            Some("30m ago")
+        );
+        assert_eq!(
+            human_age_at("2026-12-11T07:00:00+00:00", now).as_deref(),
+            Some("5h ago")
+        );
+        assert_eq!(
+            human_age_at("2026-12-08T12:00:00+00:00", now).as_deref(),
+            Some("3d ago")
+        );
+        assert_eq!(human_age_at("not a timestamp", now), None);
     }
 
     #[test]

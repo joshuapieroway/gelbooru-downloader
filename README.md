@@ -18,6 +18,8 @@ gelbooru search "landscape sky" --rating safe
 gelbooru inspect 123456
 gelbooru download 123456
 gelbooru download "landscape sky" --limit 100
+gelbooru download "landscape sky" --limit 100 --dry-run
+gelbooru download 123456 --dry-run --json
 gelbooru batch tags.txt
 gelbooru history
 gelbooru history --search landscape
@@ -33,6 +35,12 @@ gelbooru export "landscape sky" csv results.csv
 gelbooru repl
 gelbooru tui
 ```
+
+`download --dry-run` resolves the query and prints the posts (or JSON with
+`--json`) without transferring media or creating the download directory. Sort
+keys are `score`, `id`, `width`, `height`, `created`, `date`, `created_at`,
+and `rating`; order is `asc` or `desc`. The REPL accepts the same flags on
+`search` and `download`.
 
 ## TUI
 
@@ -156,11 +164,12 @@ that were still queued or downloading when a run was interrupted are resumed
 automatically when the TUI starts.
 
 ```bash
-gelbooru queue list            # pending, active, and failed rows
+gelbooru queue list            # pending, active, and failed rows (with age)
 gelbooru queue resume          # continue queued/downloading rows
 gelbooru queue retry           # requeue failed rows and resume
 gelbooru queue clear --failed  # drop failed rows
 gelbooru queue remove <id>     # drop one row
+gelbooru queue prune --older-than-days 30 --failed-only
 ```
 
 ## Configuration

@@ -562,6 +562,36 @@ impl HistoryDb {
         .await
         .map_err(|e| AppError::Other(anyhow::anyhow!(e)))?
     }
+
+    /// Delete finished rows whose last update is older than `older_than_days`.
+    ///
+    /// Rows still `queued` or `downloading` are always kept: they may belong to
+    /// a killed process that `queue resume` can still finish. `status` narrows
+    /// the cleanup to one finished state (the CLI uses `failed`).
+    pub async fn queue_prune(&self, older_than_days: u32, status: Option<&str>) -> Result<usize> {
+        let conn = self.conn.clone();
+        let cutoff = (Utc::now() - chrono::Duration::days(i64::from(older_than_days))).to_rfc3339();
+        let status = status.map(str::to_string);
+        tokio::task::spawn_blocking(move || {
+            let c = safe_lock(&conn);
+            let changed = match status {
+                Some(status) => c.execute(
+                    "DELETE FROM download_queue
+                     WHERE status=?1 AND status NOT IN ('queued','downloading') AND updated_at < ?2",
+                    params![status, cutoff],
+                ),
+                None => c.execute(
+                    "DELETE FROM download_queue
+                     WHERE status NOT IN ('queued','downloading') AND updated_at < ?1",
+                    params![cutoff],
+                ),
+            }
+            .map_err(AppError::from)?;
+            Ok(changed)
+        })
+        .await
+        .map_err(|e| AppError::Other(anyhow::anyhow!(e)))?
+    }
 }
 
 fn queue_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<QueuedDownload> {
@@ -884,6 +914,62 @@ mod tests {
         assert_eq!(same_id, id);
         assert!(db.queue_failed().await.unwrap().is_empty());
         assert_eq!(db.queue_pending().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn queue_prune_removes_only_old_finished_rows() {
+        let db = HistoryDb::open_in_memory().unwrap();
+        let queued = db
+            .enqueue_queue(
+                queued_post(1),
+                "/tmp/out".to_string(),
+                String::new(),
+                String::new(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        for id in [2, 3] {
+            let row = db
+                .enqueue_queue(
+                    queued_post(id),
+                    "/tmp/out".to_string(),
+                    String::new(),
+                    String::new(),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+            db.queue_set_failed(row, "nope").await.unwrap();
+        }
+
+        // Only failed rows are pruned, and the active queued row survives.
+        assert_eq!(db.queue_prune(0, Some("failed")).await.unwrap(), 2);
+        let remaining = db.queue_list(10).await.unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, queued);
+
+        // Active rows are never pruned even when the age threshold is zero.
+        assert_eq!(db.queue_prune(0, None).await.unwrap(), 0);
+        assert_eq!(db.queue_list(10).await.unwrap().len(), 1);
+
+        // A one-day threshold keeps fresh failed rows.
+        let row = db
+            .enqueue_queue(
+                queued_post(4),
+                "/tmp/out".to_string(),
+                String::new(),
+                String::new(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        db.queue_set_failed(row, "nope").await.unwrap();
+        assert_eq!(db.queue_prune(1, Some("failed")).await.unwrap(), 0);
+        assert_eq!(db.queue_prune(1, None).await.unwrap(), 0);
     }
 
     #[tokio::test]
