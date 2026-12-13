@@ -1,6 +1,6 @@
 # TODO — gelbooru-downloader
 
-Project version: 1.3.0 (2026-12-11)
+Project version: 1.3.1 (2026-12-12)
 Source of truth for planned work. Update as items ship; move done items to the bottom.
 
 ## High Priority — sort/filter parity
@@ -30,7 +30,7 @@ Source of truth for planned work. Update as items ship; move done items to the b
 ## Low Priority / Future
 
 - [x] Document sort values and template placeholders in `--help` long-help (`score`, `id`, `width`, `height`, `created`, `rating`)
-- [ ] Add TUI sort control (cycle `score`/`id`/`date`) and limit control alongside the existing 25/50/100 page cycle
+- [x] Add TUI sort control (`t` cycles `score`/`id`/... and `o` toggles asc/desc) alongside the existing 25/50/100 page cycle (limit control remains open)
 - [ ] Export history with `--format=json` in addition to CSV; include `sort`/`order` used for the search
 - [ ] Reduce TUI `viewer.rs` size (2451 lines) by extracting preview cache and tag-panel rendering
 - [ ] Add a `gelbooru doctor` / `gelbooru status` command that reports config, DB size, queue depth, and disk usage

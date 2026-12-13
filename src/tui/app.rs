@@ -268,6 +268,11 @@ struct AppState {
     /// True when the current page filled up, meaning another page may exist.
     /// Used for boards (Rule34) that do not report a total count.
     search_has_more: bool,
+    /// Server-side sort key for searches (`score`, `id`, ...). `None` keeps the
+    /// board's default order.
+    search_sort: Option<String>,
+    /// Sort direction (`asc`/`desc`) paired with `search_sort`.
+    search_order: Option<String>,
     /// Columns to display in the search results, in order.
     search_columns: Vec<String>,
     /// Autocomplete suggestions for the current search input (tag, post count).
@@ -331,6 +336,8 @@ impl AppState {
             search_per_page: 50,
             search_total: 0,
             search_has_more: false,
+            search_sort: None,
+            search_order: None,
             search_columns: if columns.is_empty() {
                 vec![
                     "rating".into(),
@@ -467,7 +474,7 @@ impl Drop for ScreenGuard {
 #[allow(clippy::needless_borrow)]
 fn begin_search(state: &Arc<Mutex<AppState>>, page: usize) {
     let page = page.max(1);
-    let (client, query, per_page, seq) = {
+    let (client, query, per_page, seq, sort, order) = {
         let mut st = safe_lock(state);
         st.search_seq = st.search_seq.wrapping_add(1);
         st.searching = true;
@@ -480,6 +487,8 @@ fn begin_search(state: &Arc<Mutex<AppState>>, page: usize) {
             st.query.trim().to_string(),
             st.search_per_page,
             st.search_seq,
+            st.search_sort.clone(),
+            st.search_order.clone(),
         )
     };
 
@@ -506,6 +515,8 @@ fn begin_search(state: &Arc<Mutex<AppState>>, page: usize) {
             // The window function fetches enough per branch to fill this page.
             params.limit = 0;
             params.page_size = per_page as u32;
+            params.sort = sort.clone();
+            params.order = order.clone();
             let mut cfg = Config::default();
             cfg.search.default_rating = "all".to_string();
             let offset = page.saturating_sub(1).saturating_mul(per_page);
@@ -529,7 +540,13 @@ fn begin_search(state: &Arc<Mutex<AppState>>, page: usize) {
             let api_query = crate::api::search::translate_operators(&query);
             if !api_query.is_empty() {
                 match client
-                    .search_page(&api_query, per_page as u32, page as u32, None, None)
+                    .search_page(
+                        &api_query,
+                        per_page as u32,
+                        page as u32,
+                        sort.as_deref(),
+                        order.as_deref(),
+                    )
                     .await
                 {
                     Ok((posts, t)) => {
@@ -618,6 +635,54 @@ fn begin_search(state: &Arc<Mutex<AppState>>, page: usize) {
 
 fn total_search_pages(total: i64, per_page: usize) -> usize {
     ((total.max(0) as usize + per_page.max(1) - 1) / per_page.max(1)).max(1)
+}
+
+/// Sort keys cycled by `t` in the Search tab. `None` restores the board's
+/// default ordering.
+const SEARCH_SORTS: &[Option<&str>] = &[
+    None,
+    Some("score"),
+    Some("id"),
+    Some("width"),
+    Some("height"),
+    Some("created"),
+    Some("rating"),
+];
+
+fn cycle_search_sort(current: Option<&str>) -> Option<String> {
+    let index = SEARCH_SORTS
+        .iter()
+        .position(|sort| *sort == current)
+        .unwrap_or(0);
+    SEARCH_SORTS[(index + 1) % SEARCH_SORTS.len()].map(str::to_string)
+}
+
+/// Title fragment showing the active server-side sort.
+fn search_sort_label(state: &AppState) -> String {
+    match state.search_sort.as_deref() {
+        Some(sort) => format!(
+            "Sort {} {}",
+            sort,
+            state.search_order.as_deref().unwrap_or("desc")
+        ),
+        None => "Sort default".to_string(),
+    }
+}
+
+fn search_title(state: &AppState) -> String {
+    format!(
+        "Search Results - {} ({})  {}  {}  Per page {}",
+        state.source.label(),
+        state.results.len(),
+        search_pages_label(
+            state.search_total,
+            state.search_per_page,
+            state.search_page,
+            state.search_has_more
+        ),
+        search_sort_label(state),
+        state.search_per_page
+    )
 }
 
 /// Human-readable page indicator. Boards without a result count (Rule34) show
@@ -1079,6 +1144,35 @@ fn handle_key(st: &mut AppState, code: KeyCode, modifiers: KeyModifiers) -> UiAc
                 }
                 UiAction::None
             }
+            KeyCode::Char('t') if st.tab == 0 => {
+                st.search_sort = cycle_search_sort(st.search_sort.as_deref());
+                if st.search_sort.is_none() {
+                    st.search_order = None;
+                }
+                if !st.query.trim().is_empty() {
+                    return UiAction::Search(1);
+                }
+                UiAction::None
+            }
+            KeyCode::Char('o') if st.tab == 0 => {
+                // Direction is only meaningful with a sort key; pick the usual
+                // score sort on the first press so `o` always does something.
+                if st.search_sort.is_none() {
+                    st.search_sort = Some("score".to_string());
+                }
+                st.search_order = Some(
+                    if st.search_order.as_deref() == Some("asc") {
+                        "desc"
+                    } else {
+                        "asc"
+                    }
+                    .to_string(),
+                );
+                if !st.query.trim().is_empty() {
+                    return UiAction::Search(1);
+                }
+                UiAction::None
+            }
             KeyCode::Char('1') => {
                 st.tab = 0;
                 st.scroll = 0;
@@ -1373,7 +1467,7 @@ fn draw(f: &mut ratatui::Frame, app: &AppState) {
         let help = match app.mode {
             Mode::Normal => {
                 if app.tab == 0 {
-                    "Tab/←→ view  1-5 tabs  ↑↓ scroll  / search  s site  v view  q quit"
+                    "Tab/←→ view  1-5 tabs  ↑↓ scroll  / search  s site  t sort  o order  v view  q quit"
                 } else {
                     "Tab/←→ view  1-5 select  q quit"
                 }
@@ -1501,18 +1595,7 @@ fn draw_search(f: &mut ratatui::Frame, app: &AppState, area: Rect) {
                 Block::default()
                     .borders(Borders::ALL)
                     .border_type(BorderType::Rounded)
-                    .title(format!(
-                        "Search Results - {} ({})  {}  Per page {}",
-                        app.source.label(),
-                        app.results.len(),
-                        search_pages_label(
-                            app.search_total,
-                            app.search_per_page,
-                            app.search_page,
-                            app.search_has_more
-                        ),
-                        app.search_per_page
-                    ))
+                    .title(search_title(app))
                     .border_style(Style::default().fg(C_MUTED)),
             );
         f.render_widget(para, chunks[0]);
@@ -1562,18 +1645,7 @@ fn draw_search(f: &mut ratatui::Frame, app: &AppState, area: Rect) {
                 Block::default()
                     .borders(Borders::ALL)
                     .border_type(BorderType::Rounded)
-                    .title(format!(
-                        "Search Results - {} ({})  {}  Per page {}",
-                        app.source.label(),
-                        app.results.len(),
-                        search_pages_label(
-                            app.search_total,
-                            app.search_per_page,
-                            app.search_page,
-                            app.search_has_more
-                        ),
-                        app.search_per_page
-                    ))
+                    .title(search_title(app))
                     .border_style(Style::default().fg(C_MUTED)),
             );
         let visible_rows = usize::from(chunks[0].height.saturating_sub(3)).max(1);
@@ -2038,6 +2110,79 @@ mod tests {
         assert_eq!(search_pages_label(440, 50, 2, true), "Page 2/9");
         assert_eq!(search_pages_label(0, 50, 3, true), "Page 3+");
         assert_eq!(search_pages_label(0, 50, 3, false), "Page 3");
+    }
+
+    #[test]
+    fn sort_key_cycles_through_every_sort_and_back_to_default() {
+        let mut app = AppState::new(
+            None,
+            None,
+            Source::Gelbooru,
+            Config::default(),
+            None,
+            Vec::new(),
+        );
+        app.query = "cat".into();
+        assert!(matches!(
+            handle_key(&mut app, KeyCode::Char('t'), KeyModifiers::NONE),
+            UiAction::Search(1)
+        ));
+        assert_eq!(app.search_sort.as_deref(), Some("score"));
+        assert_eq!(app.search_order, None);
+
+        for expected in ["id", "width", "height", "created", "rating"] {
+            handle_key(&mut app, KeyCode::Char('t'), KeyModifiers::NONE);
+            assert_eq!(app.search_sort.as_deref(), Some(expected));
+        }
+        handle_key(&mut app, KeyCode::Char('t'), KeyModifiers::NONE);
+        assert_eq!(app.search_sort, None);
+        assert_eq!(app.search_order, None);
+    }
+
+    #[test]
+    fn order_key_picks_score_and_toggles_direction() {
+        let mut app = AppState::new(
+            None,
+            None,
+            Source::Gelbooru,
+            Config::default(),
+            None,
+            Vec::new(),
+        );
+        // An empty query updates the state without starting a search.
+        assert!(matches!(
+            handle_key(&mut app, KeyCode::Char('o'), KeyModifiers::NONE),
+            UiAction::None
+        ));
+        assert_eq!(app.search_sort.as_deref(), Some("score"));
+        assert_eq!(app.search_order.as_deref(), Some("asc"));
+
+        handle_key(&mut app, KeyCode::Char('o'), KeyModifiers::NONE);
+        assert_eq!(app.search_order.as_deref(), Some("desc"));
+
+        app.query = "cat".into();
+        assert!(matches!(
+            handle_key(&mut app, KeyCode::Char('o'), KeyModifiers::NONE),
+            UiAction::Search(1)
+        ));
+        assert_eq!(app.search_order.as_deref(), Some("asc"));
+    }
+
+    #[test]
+    fn search_title_shows_the_active_sort() {
+        let mut app = AppState::new(
+            None,
+            None,
+            Source::Gelbooru,
+            Config::default(),
+            None,
+            Vec::new(),
+        );
+        assert!(search_title(&app).contains("Sort default"));
+        app.search_sort = Some("score".into());
+        assert!(search_title(&app).contains("Sort score desc"));
+        app.search_order = Some("asc".into());
+        assert!(search_title(&app).contains("Sort score asc"));
     }
 
     #[test]

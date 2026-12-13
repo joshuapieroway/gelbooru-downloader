@@ -57,6 +57,9 @@ or `Tab`/`←`/`→`).
   paging through `cat | dog` shows results from both sides.
 - `s` switches the search tab between Gelbooru and Rule34. The current board
   is shown in the search box and results title.
+- `t` cycles the server-side sort (`score`, `id`, `width`, `height`,
+  `created`, `rating`, then the board default). `o` switches the direction
+  between ascending and descending; the first press picks `score`.
 - `n`/`p` page, `+`/`-` change page size, `v`/Enter open the viewer.
 - Bottom hints are context-aware per tab.
 

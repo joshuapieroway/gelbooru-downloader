@@ -4,6 +4,23 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.1] - 2026-12-12
+
+Patch release: server-side sorting from the TUI search tab.
+
+### Added
+
+- `t` in the Search tab cycles the server-side sort through `score`, `id`,
+  `width`, `height`, `created`, `rating`, and the board default. `o` toggles
+  the direction between ascending and descending (the first press selects
+  `score`). The results title shows the active sort, and changing it restarts
+  the search on page 1.
+- Sorting applies to plain and `|` OR queries on both Gelbooru and Rule34.
+
+### Tests
+
+- Added key-handling tests for the sort cycle, order toggle, and title label.
+
 ## [1.3.0] - 2026-12-11
 
 Minor release: safe previews of search results and easier queue upkeep.
