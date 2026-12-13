@@ -256,6 +256,40 @@ impl GelbooruClient {
         Err(AppError::Api(msg))
     }
 
+    /// Gelbooru and Rule34 ignore the `sort`/`order` query parameters. Both
+    /// honor search metatags instead: `sort:score` (descending) and
+    /// `sort:score:asc`. Translate an explicit sort into that form and replace
+    /// any `sort:` already present in the query, so the flag always wins.
+    /// `created`/`date`/`created_at` map to `id`, which follows creation order
+    /// on both boards (their date fields are inconsistent or missing).
+    fn apply_sort_metatag(tags: &str, sort: Option<&str>, order: Option<&str>) -> String {
+        let Some(sort) = sort.map(str::trim).filter(|sort| !sort.is_empty()) else {
+            return tags.to_string();
+        };
+        let lower = sort.to_ascii_lowercase();
+        let sort = match lower.as_str() {
+            "created" | "date" | "created_at" => "id",
+            other => other,
+        };
+        let mut out = tags
+            .split_whitespace()
+            .filter(|tag| !tag.to_ascii_lowercase().starts_with("sort:"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        let ascending = order
+            .map(|order| order.trim().eq_ignore_ascii_case("asc"))
+            .unwrap_or(false);
+        if ascending {
+            out.push_str(&format!("sort:{sort}:asc"));
+        } else {
+            out.push_str(&format!("sort:{sort}"));
+        }
+        out
+    }
+
     pub async fn search_page(
         &self,
         tags: &str,
@@ -272,11 +306,12 @@ impl GelbooruClient {
         let limit = limit.clamp(1, crate::api::search::MAX_PAGE_SIZE);
         let limit_s = limit.to_string();
         let pid_s = pid.to_string();
+        let tags = Self::apply_sort_metatag(tags, sort, order);
         let mut params: Vec<(&str, String)> = vec![
             ("page", "dapi".to_string()),
             ("s", "post".to_string()),
             ("q", "index".to_string()),
-            ("tags", tags.to_string()),
+            ("tags", tags),
             ("limit", limit_s),
             ("pid", pid_s),
             ("json", "1".to_string()),
@@ -285,16 +320,6 @@ impl GelbooruClient {
             // Rule34 can return per-post tag types, which the search columns
             // and viewer use to find character/series tags.
             params.push(("fields", "tag_info".to_string()));
-        }
-        if let Some(srt) = sort {
-            if !srt.is_empty() {
-                params.push(("sort", srt.to_string()));
-            }
-        }
-        if let Some(ord) = order {
-            if !ord.is_empty() {
-                params.push(("order", ord.to_string()));
-            }
         }
         // Retry the whole request on a non-JSON/empty body (often a transient
         // rate-limit or gateway response) with exponential backoff.
@@ -710,6 +735,110 @@ mod tests {
         cfg.rule34.user_id = "42".to_string();
         cfg.rule34.api_key = "secret".to_string();
         cfg
+    }
+
+    fn gelbooru_config(server: &MockServer) -> Config {
+        let mut cfg = Config::default();
+        cfg.api.base_url = server.uri();
+        cfg.api.user_id = "42".to_string();
+        cfg.api.api_key = "secret".to_string();
+        cfg
+    }
+
+    /// Tags parameter of the single request the server received.
+    async fn sent_tags(server: &MockServer) -> String {
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let url = url::Url::parse(requests[0].url.as_str()).unwrap();
+        url.query_pairs()
+            .find(|(key, _)| key == "tags")
+            .map(|(_, value)| value.into_owned())
+            .unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn sort_is_sent_as_a_search_metatag() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/index.php"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("[]"))
+            .mount(&server)
+            .await;
+
+        let client = GelbooruClient::new(&gelbooru_config(&server)).unwrap();
+        client
+            .search_page("cat_ears -dog", 10, 1, Some("score"), Some("desc"))
+            .await
+            .unwrap();
+        assert_eq!(sent_tags(&server).await, "cat_ears -dog sort:score");
+    }
+
+    #[tokio::test]
+    async fn ascending_sort_is_sent_with_the_asc_suffix() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/index.php"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("[]"))
+            .mount(&server)
+            .await;
+
+        let client = GelbooruClient::new(&gelbooru_config(&server)).unwrap();
+        client
+            .search_page("cat_ears", 10, 1, Some("width"), Some("asc"))
+            .await
+            .unwrap();
+        assert_eq!(sent_tags(&server).await, "cat_ears sort:width:asc");
+    }
+
+    #[tokio::test]
+    async fn rule34_sort_uses_the_same_search_metatag() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/index.php"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("[]"))
+            .mount(&server)
+            .await;
+
+        let client = GelbooruClient::new_for(&rule34_config(&server), Source::Rule34).unwrap();
+        client
+            .search_page("hero", 10, 1, Some("score"), Some("asc"))
+            .await
+            .unwrap();
+        assert_eq!(sent_tags(&server).await, "hero sort:score:asc");
+    }
+
+    #[tokio::test]
+    async fn explicit_sort_replaces_a_metatag_already_in_the_query() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/index.php"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("[]"))
+            .mount(&server)
+            .await;
+
+        let client = GelbooruClient::new(&gelbooru_config(&server)).unwrap();
+        client
+            .search_page("cat sort:id dog", 10, 1, Some("score"), None)
+            .await
+            .unwrap();
+        assert_eq!(sent_tags(&server).await, "cat dog sort:score");
+    }
+
+    #[tokio::test]
+    async fn date_sort_uses_the_id_metatag_supported_by_both_boards() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/index.php"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("[]"))
+            .mount(&server)
+            .await;
+
+        let client = GelbooruClient::new(&gelbooru_config(&server)).unwrap();
+        client
+            .search_page("cat", 10, 1, Some("date"), Some("desc"))
+            .await
+            .unwrap();
+        assert_eq!(sent_tags(&server).await, "cat sort:id");
     }
 
     #[test]

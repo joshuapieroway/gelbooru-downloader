@@ -39,7 +39,8 @@ gelbooru tui
 `download --dry-run` resolves the query and prints the posts (or JSON with
 `--json`) without transferring media or creating the download directory. Sort
 keys are `score`, `id`, `width`, `height`, `created`, `date`, `created_at`,
-and `rating`; order is `asc` or `desc`. The REPL accepts the same flags on
+and `rating`; order is `asc` or `desc`. Date keys follow post-id order, which
+tracks creation order on both boards. The REPL accepts the same flags on
 `search` and `download`.
 
 ## TUI

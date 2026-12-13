@@ -1,6 +1,6 @@
 # TODO — gelbooru-downloader
 
-Project version: 1.3.1 (2026-12-12)
+Project version: 1.3.2 (2026-12-13)
 Source of truth for planned work. Update as items ship; move done items to the bottom.
 
 ## High Priority — sort/filter parity

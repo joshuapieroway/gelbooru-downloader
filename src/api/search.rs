@@ -390,7 +390,9 @@ pub async fn search_single(
                 "id" => a.id.cmp(&b.id),
                 "width" => a.width.cmp(&b.width),
                 "height" => a.height.cmp(&b.height),
-                "created" | "date" | "created_at" => a.created_at.cmp(&b.created_at),
+                // Both boards ignore `sort:created` and Rule34 does not
+                // report `created_at`; post ids follow creation order.
+                "created" | "date" | "created_at" => a.id.cmp(&b.id),
                 "rating" => a.rating.cmp(&b.rating),
                 _ => a.id.cmp(&b.id),
             };
@@ -1496,7 +1498,9 @@ fn sort_posts(posts: &mut [Post], params: &SearchParams, metatags: &[String]) {
             "id" => a.id.cmp(&b.id),
             "width" => a.width.cmp(&b.width),
             "height" => a.height.cmp(&b.height),
-            "created" | "date" | "created_at" => a.created_at.cmp(&b.created_at),
+            // Both boards ignore `sort:created` and Rule34 does not report
+            // `created_at`; post ids follow creation order.
+            "created" | "date" | "created_at" => a.id.cmp(&b.id),
             "rating" => a.rating.cmp(&b.rating),
             _ => a.id.cmp(&b.id),
         };

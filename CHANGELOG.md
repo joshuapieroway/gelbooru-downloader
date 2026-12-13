@@ -4,6 +4,29 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.2] - 2026-12-13
+
+Patch release: sorting actually reaches Gelbooru and Rule34.
+
+### Fixed
+
+- `--sort`/`--order` and the TUI `t`/`o` keys were sent as `sort`/`order`
+  query parameters, which both boards ignore. They are now translated into
+  the search metatags the boards honor (`sort:score`, `sort:score:asc`), so
+  results are ordered by the whole result set instead of only the first
+  fetched page. An explicit sort also replaces any `sort:` already typed in
+  the query.
+- `created`/`date`/`created_at` sorting uses post id order on the server and
+  in client-side merges. The boards ignore `sort:created`, and Rule34 does not
+  return `created_at` at all, so the previous string comparison was not
+  chronological.
+
+### Tests
+
+- Added wiremock coverage proving the sort metatag is sent for descending,
+  ascending, and Rule34 searches, that existing sort tags are replaced, and
+  that a TUI search passes the active sort through to the request.
+
 ## [1.3.1] - 2026-12-12
 
 Patch release: server-side sorting from the TUI search tab.

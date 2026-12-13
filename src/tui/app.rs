@@ -2185,6 +2185,48 @@ mod tests {
         assert!(search_title(&app).contains("Sort score asc"));
     }
 
+    #[tokio::test]
+    async fn begin_search_sends_the_active_sort_to_the_server() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/index.php"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("[]"))
+            .mount(&server)
+            .await;
+
+        let mut cfg = Config::default();
+        cfg.api.base_url = server.uri();
+        cfg.api.user_id = "42".to_string();
+        cfg.api.api_key = "secret".to_string();
+        let client = GelbooruClient::new(&cfg).unwrap();
+        let mut app = AppState::new(None, Some(client), Source::Gelbooru, cfg, None, Vec::new());
+        app.query = "cat".to_string();
+        app.search_sort = Some("score".to_string());
+        app.search_order = Some("asc".to_string());
+        let state = Arc::new(Mutex::new(app));
+
+        begin_search(&state, 1);
+        let mut requests = Vec::new();
+        for _ in 0..100 {
+            requests = server.received_requests().await.unwrap();
+            if !requests.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(requests.len(), 1);
+        let url = url::Url::parse(requests[0].url.as_str()).unwrap();
+        let tags = url
+            .query_pairs()
+            .find(|(key, _)| key == "tags")
+            .map(|(_, value)| value.into_owned())
+            .unwrap_or_default();
+        assert_eq!(tags, "cat sort:score:asc");
+    }
+
     #[test]
     fn settings_store_rule34_credentials_and_site() {
         let mut cfg = Config::default();
