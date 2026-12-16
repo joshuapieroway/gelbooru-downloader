@@ -461,16 +461,17 @@ impl DownloadEngine {
         }
 
         // Duplicate check by post_id. Use the recorded path rather than the
-        // newly rendered one, so changing the filename template does not
-        // re-download a post that is already on disk under another name.
-        // Only apply this check when the existing path is in the SAME directory
-        // as the target output_dir to prevent incorrect skipping.
+        // newly rendered one, so changing the filename or folder template does
+        // not re-download a post that is already on disk under another name.
+        // A post is unique to the library, not to the output directory: users
+        // organise one library into per-character `--output` folders, and a
+        // multi-character post must not be copied into every one of them.
+        // `--force` (skip_duplicates = false) still allows an explicit copy.
         if self.config.downloads.skip_duplicates {
             if let Some(db) = &self.db {
                 if let Some(existing) = db.post_path(post.id).await.unwrap_or(None) {
                     let existing_path = PathBuf::from(&existing);
-                    // Only skip if the existing path is in the same directory as the target
-                    if existing_path.parent() == final_path.parent() && existing_path.exists() {
+                    if existing_path.exists() {
                         if let Some(queue) = &self.queue {
                             queue.set_status(post_id, DownloadStatus::Completed).await;
                         }

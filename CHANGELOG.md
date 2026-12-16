@@ -4,6 +4,37 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.3] - 2026-12-15
+
+Patch release: one copy per post across output folders.
+
+### Fixed
+
+- `--sort`/`--order` (and `sort:` metatags) with `--limit 0`, or any sorted
+  search that crosses the boards' deep-pagination cap, no longer silently
+  truncates results. The continuation past the "Too deep!" cap used an
+  `id:<min_id` cursor while the board was ordered by score or another key, so
+  everything outside the first capped window was skipped (`rias_gremory`
+  reported 1,050 posts instead of 4,080). Unlimited sorted searches now page
+  in default id order and sort client-side; small limited sorted searches keep
+  using server-side sort. This caused the apparent "only 1k detected" after
+  new uploads; it was independent of the duplicate fix below.
+- Updating a library organised into per-character `--output` folders no longer
+  re-downloads posts that already exist in another folder. The duplicate check
+  only accepted a history record in the exact target directory, so a newly
+  uploaded post tagged with several characters was saved once per character
+  folder during updates (350 of the last 1,050 downloads had multiple copies).
+  The recorded file now skips the post wherever it lives; `--force` still
+  downloads an explicit second copy.
+
+### Tests
+
+- Added capped fake-board coverage proving unlimited and limited score-sorted
+  searches page past the deep cap, `sort:` metatags work the same way, and
+  small sorted searches still use a single server-sorted page.
+- Replaced the "different directory is not skipped" regression test with
+  coverage for the library-wide skip and for `--force` copying to a new folder.
+
 ## [1.3.2] - 2026-12-13
 
 Patch release: sorting actually reaches Gelbooru and Rule34.

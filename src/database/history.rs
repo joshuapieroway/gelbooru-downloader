@@ -155,7 +155,7 @@ impl HistoryDb {
     }
 
     /// Path recorded for a completed post, if any. Used to skip the post even
-    /// when a newer filename template points at a different name.
+    /// when a newer filename or folder template points at a different name.
     pub async fn post_path(&self, post_id: i64) -> Result<Option<String>> {
         let conn = self.conn.clone();
         tokio::task::spawn_blocking(move || {

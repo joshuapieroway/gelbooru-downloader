@@ -1,6 +1,6 @@
 # TODO — gelbooru-downloader
 
-Project version: 1.3.2 (2026-12-13)
+Project version: 1.3.3 (2026-12-15)
 Source of truth for planned work. Update as items ship; move done items to the bottom.
 
 ## High Priority — sort/filter parity
@@ -19,8 +19,7 @@ Source of truth for planned work. Update as items ship; move done items to the b
 - [x] Improve JSON deserialization error handling in `src/database/history.rs::queue_row()` with tracing warning
 - [x] Fix cursor visibility bug in `src/tui/viewer.rs` - cursor now shows after image display (line 1629: changed `Hide` to `Show`)
 - [x] Fix hash-based duplicate detection bug: removing overly-aggressive post-download hash check that deleted newly downloaded files when a different file with the same hash existed in another directory. Now only the pre-download `post_id` and file-path checks apply for deduplication.
-- [x] Fix post_id duplicate check to only skip when existing path is in the same directory as the target (prevents skipping downloads to different output directories)
-- [x] Add regression test `same_post_downloaded_to_different_directory_is_not_skipped` to verify the fix
+- [x] Skip a post that is already on disk anywhere in the library, not only in the exact target folder, so per-character `--output` updates do not copy multi-character posts once per folder (v1.3.3). `--force` still copies explicitly.
 - [ ] Add coverage for `batch`, `watch`, `preset`, and `repl` integration paths (currently only API + downloader are integration-tested)
 - [x] Harden filename/folder templates: reject empty expanded names and surface a warning when every placeholder renders empty
 - [x] Add config schema validation with friendly errors for bad TOML values (concurrency, page_size, templates)
@@ -48,3 +47,4 @@ Source of truth for planned work. Update as items ship; move done items to the b
 - [x] Restore `download --sort` / `--order` (v0.4.2) — removed in v0.4.0, now available again for tag downloads
 - [x] Sort/order parity + validation for `batch`, `watch`, `preset create/run` (v0.5.0) — `validate_sort_order` fails fast with allowed values
 - [x] Propagate `engine.sort`/`engine.order` in `batch`, `watch`, `preset run` so `{sort_prefix}` works there (v0.5.1) — removed spurious `order=desc` when no `--sort` given, hardened `{character}` fallback
+- [x] Fix sorted unlimited searches stopping at the ~1k deep-pagination cap (`id:<min_id` cursor was used while the board was ordered by score): fall back to id-order paging plus client-side sort (v1.3.3)

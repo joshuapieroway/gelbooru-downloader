@@ -283,13 +283,132 @@ pub async fn search_single(
     }
     let page_size = params.page_size.clamp(1, MAX_PAGE_SIZE);
     let total_limit = params.limit; // 0 means unlimited
+    let metatags: Vec<String> = params
+        .tags
+        .split_whitespace()
+        .filter(|t| t.to_ascii_lowercase().starts_with("sort:"))
+        .map(str::to_string)
+        .collect();
+    let ordering = effective_sort(params, &metatags);
+    let unsorted_tags = strip_sort_metatags(&tags);
+
+    let mut out = if ordering.is_none() {
+        fetch_pages(
+            client,
+            PageQuery {
+                tags: &tags,
+                page_size,
+                limit: total_limit,
+                sort: None,
+                order: None,
+                filters: &filters,
+                continue_with_id_cursor: true,
+            },
+        )
+        .await?
+        .posts
+    } else if total_limit == 0 {
+        // Unlimited searches need every match. Page in the board's default
+        // id order so the `id:<min_id` cursor stays valid, then sort here.
+        fetch_pages(
+            client,
+            PageQuery {
+                tags: &unsorted_tags,
+                page_size,
+                limit: 0,
+                sort: None,
+                order: None,
+                filters: &filters,
+                continue_with_id_cursor: true,
+            },
+        )
+        .await?
+        .posts
+    } else {
+        // A board `sort:` metatag orders results away from id-descending,
+        // which breaks the id cursor past the "Too deep!" cap. Try the sorted
+        // pass first (small limits stay cheap); if it hits the cap, refetch
+        // the complete set in default order and sort it here.
+        let sorted = fetch_pages(
+            client,
+            PageQuery {
+                tags: &tags,
+                page_size,
+                limit: total_limit,
+                sort: params.sort.as_deref(),
+                order: params.order.as_deref(),
+                filters: &filters,
+                continue_with_id_cursor: false,
+            },
+        )
+        .await?;
+        if sorted.hit_too_deep {
+            fetch_pages(
+                client,
+                PageQuery {
+                    tags: &unsorted_tags,
+                    page_size,
+                    limit: 0,
+                    sort: None,
+                    order: None,
+                    filters: &filters,
+                    continue_with_id_cursor: true,
+                },
+            )
+            .await?
+            .posts
+        } else {
+            sorted.posts
+        }
+    };
+
+    if let Some((sort, desc)) = ordering {
+        sort_by_key(&mut out, &sort, desc);
+    }
+    if total_limit > 0 && out.len() > total_limit as usize {
+        out.truncate(total_limit as usize);
+    }
+    Ok(out)
+}
+
+/// One paginated pass over a query.
+struct PageQuery<'a> {
+    tags: &'a str,
+    page_size: u32,
+    /// 0 means collect every match.
+    limit: u32,
+    sort: Option<&'a str>,
+    order: Option<&'a str>,
+    filters: &'a FilterRules,
+    /// Whether the `id:<min_id` cursor may continue past the deep cap. Only
+    /// valid while the board returns posts in id-descending order.
+    continue_with_id_cursor: bool,
+}
+
+struct PageFetch {
+    posts: Vec<Post>,
+    hit_too_deep: bool,
+}
+
+async fn fetch_pages(client: &GelbooruClient, query: PageQuery<'_>) -> Result<PageFetch> {
+    let PageQuery {
+        tags,
+        page_size,
+        limit: total_limit,
+        sort,
+        order,
+        filters,
+        continue_with_id_cursor,
+    } = query;
     let mut out = Vec::new();
     let mut seen = HashSet::new();
+    let mut tags = tags.to_string();
     // Gelbooru caps a single search at ~1000 results ("Too deep!"). To
     // fetch more (e.g. `--limit 0`), we continue with an `id:<min>` filter
     // that skips already-collected posts, repeating until no new posts arrive.
     let mut min_id: Option<i64> = None;
     let mut round = 0u32;
+    let mut hit_too_deep_any = false;
     'outer: loop {
         if total_limit > 0 && out.len() as u32 >= total_limit {
             break;
@@ -309,13 +428,7 @@ pub async fn search_single(
             // wanted. Shrinking the last page changes its `pid` offset and would
             // return posts that were already fetched.
             let search_result = client
-                .search_page(
-                    &tags,
-                    page_size,
-                    page,
-                    params.sort.as_deref(),
-                    params.order.as_deref(),
-                )
+                .search_page(&tags, page_size, page, sort, order)
                 .await;
             let posts = match search_result {
                 Ok((p, _)) => p,
@@ -360,6 +473,10 @@ pub async fn search_single(
         if !hit_too_deep {
             break 'outer;
         }
+        hit_too_deep_any = true;
+        if !continue_with_id_cursor {
+            break 'outer;
+        }
         // Continue past the deep-pagination cap using an id filter.
         if min_id.is_none() || collected_this_round == 0 {
             break 'outer;
@@ -374,32 +491,71 @@ pub async fn search_single(
         let new_tags = base_tags.join(" ");
         tags = format!("{} id:<{}", new_tags, mid);
     }
-    if total_limit > 0 {
-        out.truncate(total_limit as usize);
-    }
-    // client-side sort
-    if let Some(sort) = &params.sort {
-        let desc = params
+    Ok(PageFetch {
+        posts: out,
+        hit_too_deep: hit_too_deep_any,
+    })
+}
+
+/// Resolve the effective ordering from explicit sort/order parameters or a
+/// `sort:` metatag in the query. `None` means the board's default order.
+fn effective_sort(params: &SearchParams, metatags: &[String]) -> Option<(String, bool)> {
+    if let Some(sort) = params
+        .sort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let desc = !params
             .order
             .as_deref()
-            .map(|o| o.eq_ignore_ascii_case("desc"))
-            .unwrap_or(true);
-        out.sort_by(|a, b| {
-            let cmp = match sort.to_lowercase().as_str() {
-                "score" => a.score.cmp(&b.score),
-                "id" => a.id.cmp(&b.id),
-                "width" => a.width.cmp(&b.width),
-                "height" => a.height.cmp(&b.height),
-                // Both boards ignore `sort:created` and Rule34 does not
-                // report `created_at`; post ids follow creation order.
-                "created" | "date" | "created_at" => a.id.cmp(&b.id),
-                "rating" => a.rating.cmp(&b.rating),
-                _ => a.id.cmp(&b.id),
-            };
-            if desc { cmp.reverse() } else { cmp }
-        });
+            .map(|o| o.trim().eq_ignore_ascii_case("asc"))
+            .unwrap_or(false);
+        return Some((normalize_sort_key(sort), desc));
     }
-    Ok(out)
+    let meta = metatags.iter().find_map(|m| {
+        let lower = m.to_ascii_lowercase();
+        lower.strip_prefix("sort:").map(str::to_string)
+    })?;
+    let mut parts = meta.split(':');
+    let key = normalize_sort_key(parts.next().unwrap_or(""));
+    // `sort:score:asc` is ascending; a bare `sort:score` is descending.
+    let desc = !parts
+        .next()
+        .map(|o| o.eq_ignore_ascii_case("asc"))
+        .unwrap_or(false);
+    Some((key, desc))
+}
+
+fn normalize_sort_key(sort: &str) -> String {
+    let lower = sort.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        // Both boards ignore `sort:created` and Rule34 does not report
+        // `created_at`; post ids follow creation order.
+        "created" | "date" | "created_at" => "id".to_string(),
+        _ => lower,
+    }
+}
+
+fn strip_sort_metatags(tags: &str) -> String {
+    tags.split_whitespace()
+        .filter(|t| !t.to_ascii_lowercase().starts_with("sort:"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn sort_by_key(posts: &mut [Post], sort: &str, desc: bool) {
+    posts.sort_by(|a, b| {
+        let cmp = match sort {
+            "score" => a.score.cmp(&b.score),
+            "id" => a.id.cmp(&b.id),
+            "width" => a.width.cmp(&b.width),
+            "height" => a.height.cmp(&b.height),
+            "rating" => a.rating.cmp(&b.rating),
+            _ => a.id.cmp(&b.id),
+        };
+        if desc { cmp.reverse() } else { cmp }
+    });
 }
 
 fn rating_tag(r: &str) -> &'static str {
@@ -508,6 +664,195 @@ mod tests {
         let posts = search_all(&client, &cfg, &params).await.unwrap();
         assert_eq!(posts.len(), 1);
         assert_eq!(posts[0].id, 101);
+    }
+
+    /// Minimal fake board: filters `id:<N`, orders by score when asked,
+    /// defaults to id-descending, and enforces a deep-pagination cap.
+    struct CappedBoard {
+        posts: Vec<(i64, i64)>,
+        cap_offset: usize,
+    }
+
+    impl wiremock::Respond for CappedBoard {
+        fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+            let mut tags = String::new();
+            let mut pid: usize = 0;
+            let mut limit: usize = 100;
+            for (k, v) in request.url.query_pairs() {
+                match k.as_ref() {
+                    "tags" => tags = v.into_owned(),
+                    "pid" => pid = v.parse().unwrap_or(0),
+                    "limit" => limit = v.parse().unwrap_or(100),
+                    _ => {}
+                }
+            }
+            let mut matching = self.posts.clone();
+            for token in tags.split_whitespace() {
+                if let Some(bound) = token
+                    .strip_prefix("id:<")
+                    .and_then(|n| n.parse::<i64>().ok())
+                {
+                    matching.retain(|(id, _)| *id < bound);
+                }
+            }
+            if tags.split_whitespace().any(|t| t == "sort:score") {
+                matching
+                    .sort_by_key(|(id, score)| (std::cmp::Reverse(*score), std::cmp::Reverse(*id)));
+            } else {
+                matching.sort_by_key(|(id, _)| std::cmp::Reverse(*id));
+            }
+            let offset = pid * limit;
+            if offset >= self.cap_offset {
+                return ResponseTemplate::new(200).set_body_string("Too deep!");
+            }
+            let page: Vec<serde_json::Value> = matching
+                .iter()
+                .skip(offset)
+                .take(limit)
+                .map(|(id, score)| {
+                    serde_json::json!({
+                        "id": id,
+                        "file_url": format!("http://x/{id}.jpg"),
+                        "rating": "safe",
+                        "image_width": 100,
+                        "image_height": 100,
+                        "tags": "tag",
+                        "score": score,
+                    })
+                })
+                .collect();
+            ResponseTemplate::new(200).set_body_string(body(&page))
+        }
+    }
+
+    #[tokio::test]
+    async fn unlimited_score_sort_collects_posts_beyond_the_deep_cap() {
+        let server = MockServer::start().await;
+        let posts = vec![(1, 100), (2, 1), (3, 90), (4, 2), (5, 80), (6, 3)];
+        let board = CappedBoard {
+            posts,
+            cap_offset: 4,
+        };
+        Mock::given(method("GET"))
+            .and(path("/index.php"))
+            .respond_with(board)
+            .mount(&server)
+            .await;
+
+        let mut cfg = Config::default();
+        cfg.api.base_url = server.uri();
+        let client = GelbooruClient::new(&cfg).unwrap();
+        let params = SearchParams {
+            tags: "tag".into(),
+            rating: Some("all".into()),
+            limit: 0,
+            page_size: 2,
+            sort: Some("score".into()),
+            order: Some("desc".into()),
+            ..SearchParams::new("tag".into())
+        };
+
+        let found = search_all(&client, &cfg, &params).await.unwrap();
+        assert_eq!(ids(&found), vec![1, 3, 5, 6, 4, 2]);
+    }
+
+    #[tokio::test]
+    async fn unlimited_metatag_sort_also_pages_past_the_deep_cap() {
+        let server = MockServer::start().await;
+        let posts = vec![(1, 100), (2, 1), (3, 90), (4, 2), (5, 80), (6, 3)];
+        let board = CappedBoard {
+            posts,
+            cap_offset: 4,
+        };
+        Mock::given(method("GET"))
+            .and(path("/index.php"))
+            .respond_with(board)
+            .mount(&server)
+            .await;
+
+        let mut cfg = Config::default();
+        cfg.api.base_url = server.uri();
+        let client = GelbooruClient::new(&cfg).unwrap();
+        let params = SearchParams {
+            tags: "tag sort:score".into(),
+            rating: Some("all".into()),
+            limit: 0,
+            page_size: 2,
+            ..SearchParams::new("tag sort:score".into())
+        };
+
+        let found = search_all(&client, &cfg, &params).await.unwrap();
+        assert_eq!(ids(&found), vec![1, 3, 5, 6, 4, 2]);
+    }
+
+    #[tokio::test]
+    async fn limited_score_sort_above_the_deep_cap_returns_the_real_top_n() {
+        let server = MockServer::start().await;
+        let posts = vec![(1, 100), (2, 1), (3, 90), (4, 2), (5, 80), (6, 3)];
+        let board = CappedBoard {
+            posts,
+            cap_offset: 4,
+        };
+        Mock::given(method("GET"))
+            .and(path("/index.php"))
+            .respond_with(board)
+            .mount(&server)
+            .await;
+
+        let mut cfg = Config::default();
+        cfg.api.base_url = server.uri();
+        let client = GelbooruClient::new(&cfg).unwrap();
+        let params = SearchParams {
+            tags: "tag".into(),
+            rating: Some("all".into()),
+            limit: 5,
+            page_size: 2,
+            sort: Some("score".into()),
+            order: Some("desc".into()),
+            ..SearchParams::new("tag".into())
+        };
+
+        let found = search_all(&client, &cfg, &params).await.unwrap();
+        assert_eq!(ids(&found), vec![1, 3, 5, 6, 4]);
+    }
+
+    #[tokio::test]
+    async fn small_sorted_search_still_uses_server_side_sorting() {
+        let server = MockServer::start().await;
+        let posts = vec![(1, 100), (2, 1), (3, 90), (4, 2), (5, 80), (6, 3)];
+        let board = CappedBoard {
+            posts,
+            cap_offset: 4,
+        };
+        Mock::given(method("GET"))
+            .and(path("/index.php"))
+            .respond_with(board)
+            .mount(&server)
+            .await;
+
+        let mut cfg = Config::default();
+        cfg.api.base_url = server.uri();
+        let client = GelbooruClient::new(&cfg).unwrap();
+        let params = SearchParams {
+            tags: "tag".into(),
+            rating: Some("all".into()),
+            limit: 2,
+            page_size: 2,
+            sort: Some("score".into()),
+            order: Some("desc".into()),
+            ..SearchParams::new("tag".into())
+        };
+
+        let found = search_all(&client, &cfg, &params).await.unwrap();
+        assert_eq!(ids(&found), vec![1, 3]);
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1, "small limit should stop after one page");
+        assert!(
+            requests[0]
+                .url
+                .query_pairs()
+                .any(|(k, v)| k == "tags" && v.contains("sort:score"))
+        );
     }
 
     #[tokio::test]
@@ -1480,30 +1825,7 @@ async fn search_or(
 
 /// Apply an explicit `sort`/`order` or a `sort:` metatag to merged OR results.
 fn sort_posts(posts: &mut [Post], params: &SearchParams, metatags: &[String]) {
-    let meta_sort = metatags
-        .iter()
-        .find_map(|m| m.strip_prefix("sort:").map(|s| s.to_string()));
-    let Some(sort) = params.sort.clone().or(meta_sort) else {
-        return;
-    };
-    let desc = params
-        .order
-        .as_deref()
-        .map(|o| o.eq_ignore_ascii_case("desc"))
-        .unwrap_or(true);
-    let sort = sort.to_ascii_lowercase();
-    posts.sort_by(|a, b| {
-        let cmp = match sort.as_str() {
-            "score" => a.score.cmp(&b.score),
-            "id" => a.id.cmp(&b.id),
-            "width" => a.width.cmp(&b.width),
-            "height" => a.height.cmp(&b.height),
-            // Both boards ignore `sort:created` and Rule34 does not report
-            // `created_at`; post ids follow creation order.
-            "created" | "date" | "created_at" => a.id.cmp(&b.id),
-            "rating" => a.rating.cmp(&b.rating),
-            _ => a.id.cmp(&b.id),
-        };
-        if desc { cmp.reverse() } else { cmp }
-    });
+    if let Some((sort, desc)) = effective_sort(params, metatags) {
+        sort_by_key(posts, &sort, desc);
+    }
 }
